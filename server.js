@@ -4,9 +4,7 @@ const http = require('http');
 const { Server } = require('socket.io');
 const path = require('path');
 
-// ================= CẤU HÌNH CỦA BẠN =================
-const TIKTOK_USERNAME = "ten_tiktok_cua_ban"; // Điền ID TikTok của bạn vào đây
-const INITIAL_HOURS = 1; // Số giờ ban đầu khi mở web (1 = 1 tiếng)
+const INITIAL_HOURS = 1; // Số giờ ban đầu (1 = 1 tiếng)
 
 const GIFT_RULES = {
   "rose": 1, "hoa hồng": 1,
@@ -18,41 +16,46 @@ const GIFT_RULES = {
   "money gun": 500, "súng bắn tiền": 500,
   "you're awesome": -500, "bạn thật tuyệt vời": -500
 };
-// ====================================================
 
 const app = express();
 const server = http.createServer(app);
-const io = new Server(server, {
-  cors: {
-    origin: "*"
-  }
-});
+const io = new Server(server, { cors: { origin: "*" } });
 
 app.get('/', (req, res) => {
   res.sendFile(path.join(__dirname, 'index.html'));
 });
 
-function connectTikTok() {
-  if (!TIKTOK_USERNAME || TIKTOK_USERNAME === "ten_tiktok_cua_ban") {
-    console.log("⚠️ Bạn chưa điền ID TikTok trong file server.js!");
-    return;
+let currentConnection = null;
+let currentUsername = "";
+let retryTimeout = null;
+
+function connectTikTok(username) {
+  clearTimeout(retryTimeout);
+  if (currentConnection) {
+    try { currentConnection.disconnect(); } catch (e) {}
   }
 
-  let tiktokLiveConnection = new WebcastPushConnection(TIKTOK_USERNAME);
+  currentUsername = username.replace('@', '').trim();
+  if (!currentUsername) return;
+
+  io.emit('status', { state: 'connecting', msg: `⏳ Đang kết nối tới @${currentUsername}...` });
+
+  let tiktokLiveConnection = new WebcastPushConnection(currentUsername);
+  currentConnection = tiktokLiveConnection;
 
   tiktokLiveConnection.connect().then(state => {
-    console.log(`✅ Đã kết nối phòng Live của: ${state.roomInfo.owner.nickname}`);
+    console.log(`✅ Đã kết nối: ${state.roomInfo.owner.nickname}`);
+    io.emit('status', { state: 'connected', msg: `✅ Đã kết nối: ${state.roomInfo.owner.nickname}` });
   }).catch(err => {
-    console.log('⏳ Đang đợi kênh bật Live... Thử kết nối lại sau 15 giây.');
-    setTimeout(connectTikTok, 15000);
+    console.log(`⚠️ Chưa thấy Live của @${currentUsername}, thử lại sau 15s...`);
+    io.emit('status', { state: 'waiting', msg: `⏳ Đợi @${currentUsername} bật Live (tự thử lại sau 15s)...` });
+    retryTimeout = setTimeout(() => connectTikTok(currentUsername), 15000);
   });
 
   tiktokLiveConnection.on('gift', data => {
     if (data.giftType === 1 && !data.repeatEnd) return;
-
     const giftName = data.giftName.toLowerCase().trim();
     const count = data.repeatCount || 1;
-    console.log(`🎁 ${data.uniqueId} vừa tặng ${count}x [${data.giftName}]`);
 
     if (GIFT_RULES.hasOwnProperty(giftName)) {
       const totalHoursChanged = GIFT_RULES[giftName] * count;
@@ -67,22 +70,19 @@ function connectTikTok() {
   });
 
   tiktokLiveConnection.on('streamEnd', () => {
-    console.log('📴 Phiên Live kết thúc. Đợi phiên mới sau 15 giây...');
-    setTimeout(connectTikTok, 15000);
-  });
-
-  tiktokLiveConnection.on('error', err => {
-    console.error('⚠️ Lỗi luồng dữ liệu:', err.message);
+    io.emit('status', { state: 'waiting', msg: `📴 Phiên Live kết thúc. Đợi phiên mới...` });
+    retryTimeout = setTimeout(() => connectTikTok(currentUsername), 15000);
   });
 }
 
-connectTikTok();
-
 io.on('connection', (socket) => {
-  socket.emit('init', { initialSeconds: INITIAL_HOURS * 3600 });
-});
+  socket.emit('init', { initialSeconds: INITIAL_HOURS * 3600, username: currentUsername });
 
-const PORT = process.env.PORT || 3000;
+  // Nhận lệnh nhập ID TikTok trực tiếp từ giao diện web
+  socket.on('setUsername', (newUsername) => {
+    connectTikTok(newUsername);
+  });
+});const PORT = process.env.PORT || 3000;
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`🚀 Server đồng hồ đang chạy ở cổng ${PORT}`);
 });
